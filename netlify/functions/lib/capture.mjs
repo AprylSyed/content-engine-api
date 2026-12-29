@@ -9,7 +9,7 @@ import { attachPendingPlan } from "./calendar.mjs";
 export const SOURCES = {
   scorecard: { detail: "Revenue Scorecard", label: "Revenue Scorecard", workflow: "cta" },
   ai_visibility: { detail: "AI Visibility", label: "AI Visibility", workflow: "cta" },
-  content_engine: { detail: "Content Engine", label: "Content Engine", workflow: "cta" },
+  content_engine: { detail: "Content Engine", label: "Content Engine", workflow: "content_engine" },
   sale_readiness: { detail: "Sale-Readiness Checklist", label: "Sale-Readiness Snapshot", workflow: "sale_readiness" },
 };
 
@@ -105,13 +105,21 @@ export function pick(obj, names) {
   return "";
 }
 
+// Contact names must be a real person name so Close can parse {{contact.first_name}}.
+// Missing values and anything that looks like an email stay blank.
+export function usableContactName(value, email = "") {
+  const name = cleanText(value, 120);
+  if (!name) return "";
+  if (name.includes("@")) return "";
+  if (email && name.toLowerCase() === String(email).trim().toLowerCase()) return "";
+  return name;
+}
+
 export function extractSubmission(p) {
   const email = normalizeEmail(pick(p, ["email", "Email", "Email Address", "e-mail"]));
-  let name = cleanText(pick(p, ["name", "full name", "fullname", "your name", "first name"]), 120);
-  const last = cleanText(pick(p, ["last name"]), 120);
-  if (last && !name.toLowerCase().includes(last.toLowerCase())) name = (name + " " + last).trim();
-  // Never store the email address as the contact name.
-  if (name && (name.includes("@") || name.toLowerCase() === String(email))) name = "";
+  let name = usableContactName(pick(p, ["name", "full name", "fullname", "your name", "first name"]), email);
+  const last = usableContactName(pick(p, ["last name"]), email);
+  if (last && !name.toLowerCase().includes(last.toLowerCase())) name = usableContactName((name + " " + last).trim(), email);
   const company = cleanText(pick(p, ["company", "business name", "business", "company name"]), 200);
   return { email, name, company };
 }
@@ -127,6 +135,7 @@ function cfg(env) {
     workflows: {
       cta: env.CLOSE_WORKFLOW_CTA || "",
       sale_readiness: env.CLOSE_WORKFLOW_SALE_READINESS || "",
+      content_engine: env.CLOSE_WORKFLOW_CONTENT_ENGINE || "",
     },
     senderAccountId: env.CLOSE_SENDER_ACCOUNT_ID || "",
     senderName: env.CLOSE_SENDER_NAME || "Apryl Syed",
@@ -310,8 +319,9 @@ export async function captureLead(payload, { sourceFallback = null, env = proces
       if (c.sourceFieldId && (currentDetail === undefined || currentDetail === null || currentDetail === "")) {
         updates["custom." + c.sourceFieldId] = src.detail;
       }
-      // Fill a missing contact name, never overwrite an existing one.
-      if (name && contact && !cleanText(contact.name) && contact.id) {
+      // Fill a missing or email-like contact name with a real name. Never write an email.
+      const existingName = usableContactName(contact?.name, email);
+      if (name && contact && !existingName && contact.id) {
         const cr = await close("PUT", "/contact/" + contact.id + "/", { name });
         if (!cr.ok) noteTail.push("Could not fill contact name (HTTP " + cr.status + ")");
       }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 
 import { isAllowedOrigin, checkOrigin, corsHeaders } from "../netlify/functions/lib/cors.mjs";
-import { captureLead, resolveSource, extractSubmission, honeypotTripped } from "../netlify/functions/lib/capture.mjs";
+import { captureLead, resolveSource, extractSubmission, honeypotTripped, usableContactName } from "../netlify/functions/lib/capture.mjs";
 import { _resetMemory, isRateLimited } from "../netlify/functions/lib/ratelimit.mjs";
 import { verifyWebflowSignature } from "../netlify/functions/webflow-webhook.mjs";
 import leadCapture from "../netlify/functions/lead-capture.mjs";
@@ -103,7 +103,11 @@ test("explicit source wins, detectSource is fallback", () => {
 test("contact name never becomes the email", () => {
   assert.equal(extractSubmission({ email: "a@b.com" }).name, "");
   assert.equal(extractSubmission({ email: "a@b.com", name: "a@b.com" }).name, "");
+  assert.equal(extractSubmission({ email: "a@b.com", name: "not-an-email@still" }).name, "");
+  assert.equal(usableContactName("a@b.com", "a@b.com"), "");
+  assert.equal(usableContactName("Jane Doe", "jane@example.com"), "Jane Doe");
   assert.equal(extractSubmission({ Email: "A@B.com", Name: "Jo", "Business name": "Jo LLC" }).company, "Jo LLC");
+  assert.equal(extractSubmission({ email: "jane@example.com", name: "Jane", "last name": "Doe" }).name, "Jane Doe");
 });
 
 // ---- capture ----
@@ -129,6 +133,27 @@ test("new lead without a name does not store the email as the name", async () =>
   assert.equal(create.body.name, "Acme");
 });
 
+test("email-like name is left blank; proper name is sent for first_name parsing", async () => {
+  const missing = fakeClose();
+  await captureLead({ email: "blank@example.com", name: "blank@example.com", company: "Acme", source: "scorecard" }, { env: ENV, fetchImpl: missing.impl });
+  const createdBlank = missing.calls.find((c) => c.method === "POST" && c.path === "/api/v1/lead/");
+  assert.equal(createdBlank.body.contacts[0].name, undefined);
+
+  const named = fakeClose();
+  await captureLead({ email: "jane@example.com", name: "Jane Doe", company: "Acme", source: "scorecard" }, { env: ENV, fetchImpl: named.impl });
+  const createdNamed = named.calls.find((c) => c.method === "POST" && c.path === "/api/v1/lead/");
+  assert.equal(createdNamed.body.contacts[0].name, "Jane Doe");
+
+  const existing = fakeClose({ leads: [existingLead({ contacts: [{ id: "cont_1", name: "person@example.com", emails: [{ email: "person@example.com" }] }] })] });
+  await captureLead({ email: "person@example.com", name: "person@example.com", source: "ai_visibility" }, { env: ENV, fetchImpl: existing.impl });
+  assert.equal(existing.calls.some((c) => c.method === "PUT" && c.path === "/api/v1/contact/cont_1/"), false);
+
+  const fill = fakeClose({ leads: [existingLead({ contacts: [{ id: "cont_1", name: "person@example.com", emails: [{ email: "person@example.com" }] }] })] });
+  await captureLead({ email: "person@example.com", name: "Pat Lee", source: "ai_visibility" }, { env: ENV, fetchImpl: fill.impl });
+  const cput = fill.calls.find((c) => c.method === "PUT" && c.path === "/api/v1/contact/cont_1/");
+  assert.equal(cput.body.name, "Pat Lee");
+});
+
 test("existing lead: note added, source filled only if empty, status untouched, not enrolled", async () => {
   const fc = fakeClose({ leads: [existingLead()] });
   const r = await captureLead({ email: "Person@example.com", name: "Pat", source: "ai_visibility" }, { env: ENV, fetchImpl: fc.impl });
@@ -150,11 +175,56 @@ test("existing lead with source already set is not overwritten", async () => {
 
 test("enrollment when enabled: new sale-readiness lead goes to sale-readiness workflow", async () => {
   const fc = fakeClose();
-  const env = { ...ENV, CLOSE_ENROLLMENT_ENABLED: "true", CLOSE_WORKFLOW_SALE_READINESS: "seq_sr", CLOSE_WORKFLOW_CTA: "seq_cta", CLOSE_SENDER_EMAIL: "sender@example.com" };
+  const env = { ...ENV, CLOSE_ENROLLMENT_ENABLED: "true", CLOSE_WORKFLOW_SALE_READINESS: "seq_sr", CLOSE_WORKFLOW_CTA: "seq_cta", CLOSE_WORKFLOW_CONTENT_ENGINE: "seq_ce", CLOSE_SENDER_EMAIL: "sender@example.com" };
   await captureLead({ Email: "owner@example.com", Name: "Owner", "Business name": "Biz", source: "sale_readiness" }, { env, fetchImpl: fc.impl });
   const sub = fc.calls.find((c) => c.path === "/api/v1/sequence_subscription/");
   assert.equal(sub.body.sequence_id, "seq_sr");
   assert.equal(sub.body.contact_email, "owner@example.com");
+});
+
+test("Content Engine enrollment uses only CLOSE_WORKFLOW_CONTENT_ENGINE, never CTA", async () => {
+  const env = {
+    ...ENV,
+    CLOSE_ENROLLMENT_ENABLED: "true",
+    CLOSE_WORKFLOW_CTA: "seq_cta",
+    CLOSE_WORKFLOW_CONTENT_ENGINE: "seq_ce",
+    CLOSE_WORKFLOW_SALE_READINESS: "seq_sr",
+    CLOSE_SENDER_EMAIL: "sender@example.com",
+  };
+
+  const browser = fakeClose();
+  await captureLead({ email: "ce@example.com", name: "Casey Engine", company: "Acme", source: "content_engine" }, { env, fetchImpl: browser.impl });
+  const browserSub = browser.calls.find((c) => c.path === "/api/v1/sequence_subscription/");
+  assert.equal(browserSub.body.sequence_id, "seq_ce");
+  assert.equal(browser.calls.some((c) => c.path === "/api/v1/sequence_subscription/" && c.body.sequence_id === "seq_cta"), false);
+
+  const webhook = fakeClose();
+  await captureLead({ Email: "hook@example.com", Name: "Hook Lead", company: "Acme", source: "content_engine" }, { env, fetchImpl: webhook.impl, channel: "webflow:Content Engine Lead" });
+  const webhookSub = webhook.calls.find((c) => c.path === "/api/v1/sequence_subscription/");
+  assert.equal(webhookSub.body.sequence_id, "seq_ce");
+
+  const scorecard = fakeClose();
+  await captureLead({ email: "sc@example.com", name: "Score Card", source: "scorecard" }, { env, fetchImpl: scorecard.impl });
+  assert.equal(scorecard.calls.find((c) => c.path === "/api/v1/sequence_subscription/").body.sequence_id, "seq_cta");
+});
+
+test("unset CLOSE_WORKFLOW_CONTENT_ENGINE means Content Engine is not enrolled", async () => {
+  const env = {
+    ...ENV,
+    CLOSE_ENROLLMENT_ENABLED: "true",
+    CLOSE_WORKFLOW_CTA: "seq_cta",
+    CLOSE_WORKFLOW_SALE_READINESS: "seq_sr",
+    CLOSE_SENDER_EMAIL: "sender@example.com",
+  };
+  const fc = fakeClose();
+  await captureLead({ email: "ce@example.com", name: "Casey Engine", source: "content_engine" }, { env, fetchImpl: fc.impl });
+  assert.equal(fc.calls.some((c) => c.path.includes("sequence_subscription")), false);
+  const note = fc.calls.find((c) => c.path === "/api/v1/activity/note/");
+  assert.match(note.body.note, /workflow ID not configured/);
+
+  const webhook = fakeClose();
+  await captureLead({ email: "hook@example.com", name: "Hook Lead", source: "content_engine" }, { env, fetchImpl: webhook.impl, channel: "webflow:Content Engine Lead" });
+  assert.equal(webhook.calls.some((c) => c.path.includes("sequence_subscription")), false);
 });
 
 test("enrollment skips customers, partners, open opportunities and upcoming meetings", async () => {
