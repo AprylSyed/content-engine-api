@@ -4,11 +4,14 @@
 //
 // Lead capture for the Content Engine now happens through the Webflow
 // form_submission webhook (/api/webflow-webhook), so this function no longer
-// creates Close leads. When generation succeeds and the lead already exists,
-// the pillars are attached to that lead as a note.
+// creates Close leads. When generation succeeds, the FULL internal 90-day plan
+// is saved by email and attached to the Close lead as a note, either now (if the
+// lead already exists) or later when the webhook creates/finds the lead.
+// The browser response still contains only the preview pillars.
 import { corsHeaders, checkOrigin, json } from "./lib/cors.mjs";
 import { clientIp, isRateLimited } from "./lib/ratelimit.mjs";
-import { findLeadByEmail, normalizeEmail, cleanText, honeypotTripped } from "./lib/capture.mjs";
+import { cleanText, honeypotTripped } from "./lib/capture.mjs";
+import { calendarPromptSection, calendarJsonShape, saveAndAttachPlan } from "./lib/calendar.mjs";
 
 const MODEL = process.env.MODEL || "claude-haiku-4-5";
 
@@ -84,6 +87,7 @@ Company size: ${payload.size || "(not provided)"}
 
 ${compBlock}
 
+${calendarPromptSection()}
 Return ONLY valid JSON, no markdown fences, in exactly this shape:
 {
   "pillars": [
@@ -97,50 +101,19 @@ Return ONLY valid JSON, no markdown fences, in exactly this shape:
   ],
   "competitor_note": "one sentence naming which competitor gaps these pillars exploit, mentioning at least one competitor by name"
 }
-Exactly 3 pillars. Write for the stated ideal customer.`;
+Exactly 3 pillars in "pillars" (the preview). Write for the stated ideal customer.${calendarJsonShape()}`;
 
   const apiKey = ((process.env.Content_engine_Key_3 || process.env.ANTHROPIC_API_KEY || "").trim().replace(/^["']|["']$/g, ""));
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({ model: MODEL, max_tokens: 1500, messages: [{ role: "user", content: prompt }] }),
+    body: JSON.stringify({ model: MODEL, max_tokens: Number(process.env.CONTENT_ENGINE_MAX_TOKENS || 8000), messages: [{ role: "user", content: prompt }] }),
   });
   if (!res.ok) throw new Error("anthropic HTTP " + res.status);
   const data = await res.json();
   let text = (data.content?.[0]?.text || "").trim();
   text = text.replace(/^```json?\s*/i, "").replace(/```\s*$/, "");
   return JSON.parse(text);
-}
-
-// Attach generated pillars to the lead the webhook already created. Never creates a lead.
-export async function attachPillars(payload, result, env = process.env, fetchImpl = fetch) {
-  const key = env.CLOSE || env.CLOSE_API_KEY;
-  const email = normalizeEmail(payload.email);
-  if (!key || !email) return false;
-  const auth = "Basic " + Buffer.from(key + ":").toString("base64");
-  const close = async (method, path, body) => {
-    const res = await fetchImpl("https://api.close.com/api/v1" + path, {
-      method,
-      headers: { Authorization: auth, "Content-Type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    let data = null;
-    try { data = await res.json(); } catch { data = null; }
-    return { ok: res.ok, status: res.status, data };
-  };
-  try {
-    const lead = await findLeadByEmail(close, email);
-    if (!lead) return false;
-    const note = [
-      "CONTENT ENGINE PREVIEW PILLARS",
-      ...(result?.pillars || []).map((p, i) => `${i + 1}. ${cleanText(p.name, 200)} [${cleanText(p.wedge_type, 80)}] — ${cleanText(p.why_it_converts, 400)} | Titles: ${(p.sample_titles || []).map((t) => cleanText(t, 200)).join(" / ")}`),
-      result?.competitor_note ? "Note: " + cleanText(result.competitor_note, 500) : "",
-    ].filter(Boolean).join("\n");
-    const r = await close("POST", "/activity/note/", { lead_id: lead.id, note });
-    return r.ok;
-  } catch {
-    return false;
-  }
 }
 
 export default async function handler(req) {
@@ -178,8 +151,10 @@ export default async function handler(req) {
 
   try {
     const result = await callClaude(payload, siteText, compTexts);
-    await attachPillars(payload, result);
-    return json(result, 200, headers);
+    await saveAndAttachPlan(payload, result);
+    // Never send the internal full plan to the browser.
+    const { full_plan, ...preview } = result || {};
+    return json(preview, 200, headers);
   } catch (e) {
     console.log("GEN_ERR", String(e?.message || e).slice(0, 80));
     return json({ error: "generation_failed" }, 502, headers);

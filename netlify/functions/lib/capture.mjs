@@ -1,3 +1,4 @@
+import { attachPendingPlan } from "./calendar.mjs";
 // Shared lead-capture logic for all four ApertureCodex forms:
 //   Revenue Scorecard, AI Visibility, Content Engine, Sale-Readiness Snapshot.
 //
@@ -38,6 +39,8 @@ export function normalizeSource(s) {
 export function detectSource(p) {
   if (p.top_fixes || p.weakest || p.categories) return "scorecard";
   if (p.industry || p.goal || p.deal) return "ai_visibility";
+  // Content Engine form fields (browser names and Webflow display names).
+  if (p.c1 || p.c2 || p.c3 || p.icp || p["competitor-1"] || p["competitor-2"] || p["competitor-3"] || p["company-size"]) return "content_engine";
   return null;
 }
 
@@ -356,6 +359,11 @@ export async function captureLead(payload, { sourceFallback = null, env = proces
     if (!c.sourceFieldId) lines.push("Lead Source Detail field not configured; source recorded here only: " + src.detail);
     lines.push(...noteTail, "Channel: " + channel);
     await addNote(close, leadId, lines.join("\n"));
+
+    // Content Engine: attach a plan that was generated before this lead existed.
+    if (sourceKey === "content_engine") {
+      await attachPendingPlan(email, leadId, { env, fetchImpl, now });
+    }
 
     return { status: 200, body: { ok: true }, outcome };
   } catch (e) {
