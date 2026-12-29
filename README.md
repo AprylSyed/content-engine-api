@@ -5,7 +5,7 @@ Backend for the ApertureCodex website tools (Netlify project `apeturecodex-conte
 | Endpoint | Caller | Purpose |
 |---|---|---|
 | `POST /api/lead-capture` | Revenue Scorecard (iframe on cheery-gingersnap-36bb09.netlify.app), AI Visibility | Capture the lead in Close |
-| `POST /api/content-engine` | Content Engine preview page | Generate preview pillars and the internal 90-day plan via Netlify AI Gateway (no longer creates leads) |
+| `POST /api/content-engine` | Content Engine preview page | Generate preview pillars synchronously; the full 90-day plan is generated in the background |
 | `POST /api/webflow-webhook` | Webflow `form_submission` webhook | Capture "Content Engine Lead" and "Sale-Readiness Snapshot" submissions |
 
 Functions live in `netlify/functions`; only `public/` is published, so source files are not served.
@@ -18,7 +18,7 @@ Functions live in `netlify/functions`; only `public/` is published, so source fi
 - **Workflow routing.** Revenue Scorecard and AI Visibility use `CLOSE_WORKFLOW_CTA`. Content Engine uses only `CLOSE_WORKFLOW_CONTENT_ENGINE` (never CTA). Sale-Readiness uses `CLOSE_WORKFLOW_SALE_READINESS`. If the matching workflow ID is unset, that lead is not enrolled.
 - **Beehiiv.** If `newsletter` is ticked, subscribes after the Close write with `send_welcome_email: false`. A Beehiiv failure never fails the lead.
 - **Contact names.** The email is never stored as the name. If the name is missing or contains `@`, the contact name is left blank. A provided person name is written so Close can parse `{{contact.first_name}}`.
-- **Content Engine generation.** Calls Anthropic through Netlify AI Gateway using injected `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`. Default model is `claude-sonnet-5-5`. The generation call times out before the function limit. `Content_engine_Key_3` is used only when `CONTENT_ENGINE_USE_OWN_KEY=true`.
+- **Content Engine generation.** `/api/content-engine` returns only the small preview pillars, using AI Gateway model `claude-haiku-4-5` and a short timeout so the browser response stays inside the sync limit. It then invokes `content-engine-plan-background` with a signed internal request. The background function generates the full 90-day plan with `claude-sonnet-5-5`, stores it in Netlify Blobs by email, and attaches it to the Close lead when that lead exists or is created later. `Content_engine_Key_3` is used only when `CONTENT_ENGINE_USE_OWN_KEY=true`.
 
 ## Payload (browser forms)
 ```json
@@ -50,9 +50,13 @@ Older pages without `source` still work: scorecard/AI Visibility are detected fr
 | `RATE_LIMIT_PER_HOUR` | optional | default 5 per IP |
 | `ANTHROPIC_API_KEY` | for previews | injected by Netlify AI Gateway unless you set your own Anthropic key |
 | `ANTHROPIC_BASE_URL` | for previews | injected by Netlify AI Gateway; falls back to `https://api.anthropic.com` |
-| `MODEL` | optional | defaults to `claude-sonnet-5-5` (AI Gateway supported) |
-| `CONTENT_ENGINE_MAX_TOKENS` | optional | default 8000 |
-| `CONTENT_ENGINE_TIMEOUT_MS` | optional | default 45000, kept under the function timeout |
+| `MODEL` / `CONTENT_ENGINE_PLAN_MODEL` | optional | full-plan model, defaults to `claude-sonnet-5-5` |
+| `CONTENT_ENGINE_PREVIEW_MODEL` | optional | preview model, defaults to `claude-haiku-4-5` |
+| `CONTENT_ENGINE_PREVIEW_MAX_TOKENS` | optional | default 1200 |
+| `CONTENT_ENGINE_MAX_TOKENS` | optional | full-plan default 8000 |
+| `CONTENT_ENGINE_TIMEOUT_MS` | optional | preview Anthropic timeout, default 12000 |
+| `CONTENT_ENGINE_PLAN_TIMEOUT_MS` | optional | background plan timeout, default 120000 |
+| `CONTENT_ENGINE_PLAN_SECRET` | optional | shared secret for the background trigger; if unset, derived from `CLOSE` / `CLOSE_API_KEY` |
 | `CONTENT_ENGINE_USE_OWN_KEY` | optional | default off. Set `true` only to use `Content_engine_Key_3` instead of AI Gateway |
 | `Content_engine_Key_3` | only with own-key flag | ignored unless `CONTENT_ENGINE_USE_OWN_KEY=true` |
 
