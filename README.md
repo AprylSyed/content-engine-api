@@ -5,7 +5,7 @@ Backend for the ApertureCodex website tools (Netlify project `apeturecodex-conte
 | Endpoint | Caller | Purpose |
 |---|---|---|
 | `POST /api/lead-capture` | Revenue Scorecard (iframe on cheery-gingersnap-36bb09.netlify.app), AI Visibility | Capture the lead in Close |
-| `POST /api/content-engine` | Content Engine preview page | Generate preview pillars (no longer creates leads) |
+| `POST /api/content-engine` | Content Engine preview page | Generate preview pillars and the internal 90-day plan via Netlify AI Gateway (no longer creates leads) |
 | `POST /api/webflow-webhook` | Webflow `form_submission` webhook | Capture "Content Engine Lead" and "Sale-Readiness Snapshot" submissions |
 
 Functions live in `netlify/functions`; only `public/` is published, so source files are not served.
@@ -18,6 +18,7 @@ Functions live in `netlify/functions`; only `public/` is published, so source fi
 - **Workflow routing.** Revenue Scorecard and AI Visibility use `CLOSE_WORKFLOW_CTA`. Content Engine uses only `CLOSE_WORKFLOW_CONTENT_ENGINE` (never CTA). Sale-Readiness uses `CLOSE_WORKFLOW_SALE_READINESS`. If the matching workflow ID is unset, that lead is not enrolled.
 - **Beehiiv.** If `newsletter` is ticked, subscribes after the Close write with `send_welcome_email: false`. A Beehiiv failure never fails the lead.
 - **Contact names.** The email is never stored as the name. If the name is missing or contains `@`, the contact name is left blank. A provided person name is written so Close can parse `{{contact.first_name}}`.
+- **Content Engine generation.** Calls Anthropic through Netlify AI Gateway using injected `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`. Default model is `claude-sonnet-5-5`. The generation call times out before the function limit. `Content_engine_Key_3` is used only when `CONTENT_ENGINE_USE_OWN_KEY=true`.
 
 ## Payload (browser forms)
 ```json
@@ -47,7 +48,13 @@ Older pages without `source` still work: scorecard/AI Visibility are detected fr
 | `BEEHIIV_PUBLICATION_ID` | optional | defaults to pub_9a6f3738-c5a2-42f9-85b3-0c5718896807 |
 | `ALLOWED_ORIGINS_EXTRA` | optional | comma-separated extra origins (e.g. a Webflow staging domain) |
 | `RATE_LIMIT_PER_HOUR` | optional | default 5 per IP |
-| `Content_engine_Key_3` / `ANTHROPIC_API_KEY` | for previews | already set |
+| `ANTHROPIC_API_KEY` | for previews | injected by Netlify AI Gateway unless you set your own Anthropic key |
+| `ANTHROPIC_BASE_URL` | for previews | injected by Netlify AI Gateway; falls back to `https://api.anthropic.com` |
+| `MODEL` | optional | defaults to `claude-sonnet-5-5` (AI Gateway supported) |
+| `CONTENT_ENGINE_MAX_TOKENS` | optional | default 8000 |
+| `CONTENT_ENGINE_TIMEOUT_MS` | optional | default 45000, kept under the function timeout |
+| `CONTENT_ENGINE_USE_OWN_KEY` | optional | default off. Set `true` only to use `Content_engine_Key_3` instead of AI Gateway |
+| `Content_engine_Key_3` | only with own-key flag | ignored unless `CONTENT_ENGINE_USE_OWN_KEY=true` |
 
 ## Tests
 `npm install && npm test`

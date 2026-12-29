@@ -13,7 +13,54 @@ import { clientIp, isRateLimited } from "./lib/ratelimit.mjs";
 import { cleanText, honeypotTripped } from "./lib/capture.mjs";
 import { calendarPromptSection, calendarJsonShape, saveAndAttachPlan } from "./lib/calendar.mjs";
 
-const MODEL = process.env.MODEL || "claude-haiku-4-5";
+// AI Gateway currently serves this Sonnet id directly (docs.netlify.com/build/ai-gateway/overview).
+export const DEFAULT_MODEL = "claude-sonnet-5-5";
+
+function cleanKey(v) {
+  return String(v || "").trim().replace(/^["']|["']$/g, "");
+}
+
+function trimSlash(u) {
+  return String(u || "").replace(/\/+$/, "");
+}
+
+// Default path is Netlify AI Gateway: ANTHROPIC_API_KEY + ANTHROPIC_BASE_URL.
+// Content_engine_Key_3 is used only when CONTENT_ENGINE_USE_OWN_KEY=true.
+export function resolveAnthropicConfig(env = process.env) {
+  const model = cleanKey(env.MODEL) || DEFAULT_MODEL;
+  const timeoutMs = Number(env.CONTENT_ENGINE_TIMEOUT_MS || 45000);
+  const maxTokens = Number(env.CONTENT_ENGINE_MAX_TOKENS || 8000);
+  const useOwnKey = String(env.CONTENT_ENGINE_USE_OWN_KEY || "").toLowerCase() === "true";
+
+  if (useOwnKey) {
+    const apiKey = cleanKey(env.Content_engine_Key_3);
+    if (!apiKey) {
+      return { ok: false, error: "CONTENT_ENGINE_USE_OWN_KEY is true but Content_engine_Key_3 is missing" };
+    }
+    return { ok: true, mode: "own_key", apiKey, baseUrl: "https://api.anthropic.com", model, timeoutMs, maxTokens };
+  }
+
+  const apiKey = cleanKey(env.ANTHROPIC_API_KEY);
+  const injectedBase = trimSlash(env.ANTHROPIC_BASE_URL);
+  if (!apiKey) {
+    return {
+      ok: false,
+      error: "AI Gateway credentials missing: ANTHROPIC_API_KEY is not set. Netlify injects ANTHROPIC_API_KEY and ANTHROPIC_BASE_URL when the project has no Anthropic key of its own.",
+    };
+  }
+  if (!injectedBase) {
+    console.log("GEN_WARN ANTHROPIC_BASE_URL missing; falling back to https://api.anthropic.com");
+  }
+  return {
+    ok: true,
+    mode: "gateway",
+    apiKey,
+    baseUrl: injectedBase || "https://api.anthropic.com",
+    model,
+    timeoutMs,
+    maxTokens,
+  };
+}
 
 function normalizeUrl(u) {
   if (!u) return null;
@@ -65,7 +112,7 @@ async function fetchText(url, cap = 6000, timeoutMs = 5000) {
   }
 }
 
-async function callClaude(payload, siteText, compTexts) {
+export async function callClaude(payload, siteText, compTexts, { env = process.env, fetchImpl = fetch } = {}) {
   const compBlock = compTexts
     .map((c, i) => (c.text ? `COMPETITOR ${i + 1} (${c.name}):\n${c.text}` : `COMPETITOR ${i + 1} (${c.name}): (site not readable — use the name only)`))
     .join("\n\n");
@@ -103,12 +150,28 @@ Return ONLY valid JSON, no markdown fences, in exactly this shape:
 }
 Exactly 3 pillars in "pillars" (the preview). Write for the stated ideal customer.${calendarJsonShape()}`;
 
-  const apiKey = ((process.env.Content_engine_Key_3 || process.env.ANTHROPIC_API_KEY || "").trim().replace(/^["']|["']$/g, ""));
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({ model: MODEL, max_tokens: Number(process.env.CONTENT_ENGINE_MAX_TOKENS || 8000), messages: [{ role: "user", content: prompt }] }),
-  });
+  const cfg = resolveAnthropicConfig(env);
+  if (!cfg.ok) {
+    console.log("GEN_ERR", cfg.error);
+    throw new Error(cfg.error);
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), cfg.timeoutMs);
+  let res;
+  try {
+    res = await fetchImpl(cfg.baseUrl + "/v1/messages", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "x-api-key": cfg.apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
+      body: JSON.stringify({ model: cfg.model, max_tokens: cfg.maxTokens, messages: [{ role: "user", content: prompt }] }),
+    });
+  } catch (e) {
+    if (e?.name === "AbortError") throw new Error("anthropic timeout after " + cfg.timeoutMs + "ms");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
   if (!res.ok) throw new Error("anthropic HTTP " + res.status);
   const data = await res.json();
   let text = (data.content?.[0]?.text || "").trim();
@@ -156,7 +219,7 @@ export default async function handler(req) {
     const { full_plan, ...preview } = result || {};
     return json(preview, 200, headers);
   } catch (e) {
-    console.log("GEN_ERR", String(e?.message || e).slice(0, 80));
+    console.log("GEN_ERR", String(e?.message || e).slice(0, 240));
     return json({ error: "generation_failed" }, 502, headers);
   }
 }
