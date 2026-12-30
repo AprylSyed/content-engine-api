@@ -22,7 +22,7 @@ export function resolveAnthropicConfig(env = process.env, purpose = "preview") {
     ? (env.CONTENT_ENGINE_PLAN_TIMEOUT_MS || 120000)
     : (env.CONTENT_ENGINE_TIMEOUT_MS || 12000));
   const maxTokens = Number(isPlan
-    ? (env.CONTENT_ENGINE_MAX_TOKENS || 8000)
+    ? (env.CONTENT_ENGINE_MAX_TOKENS || 16000)
     : (env.CONTENT_ENGINE_PREVIEW_MAX_TOKENS || 1200));
   const useOwnKey = String(env.CONTENT_ENGINE_USE_OWN_KEY || "").toLowerCase() === "true";
 
@@ -208,9 +208,38 @@ async function callAnthropic(prompt, purpose, { env = process.env, fetchImpl = f
   }
   if (!res.ok) throw new Error("anthropic HTTP " + res.status);
   const data = await res.json();
-  let text = (data.content?.[0]?.text || "").trim();
-  text = text.replace(/^```json?\s*/i, "").replace(/```\s*$/, "");
-  return JSON.parse(text);
+  const text = extractAnthropicText(data);
+  if (data.stop_reason === "max_tokens") {
+    console.log("GEN_ERR anthropic stop_reason max_tokens", "purpose", purpose, "chars", text.length);
+    throw new Error("anthropic response truncated at max_tokens");
+  }
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    console.log("GEN_ERR anthropic json", String(e?.message || e).slice(0, 80), "purpose", purpose, "stop", data.stop_reason || "", "chars", text.length);
+    throw e;
+  }
+}
+
+// Sonnet 5.5 thinks by default, so the first content block can be thinking
+// and content[0].text is empty. Join every text block instead.
+export function extractAnthropicText(data) {
+  const blocks = Array.isArray(data?.content) ? data.content : [];
+  let text = blocks
+    .filter((b) => b && (b.type === "text" || (b.type == null && typeof b.text === "string")))
+    .map((b) => String(b.text || ""))
+    .join("\n")
+    .trim();
+  if (!text) {
+    const types = blocks.map((b) => b?.type || "unknown").join(",") || "none";
+    console.log("GEN_ERR anthropic no_text_block", "stop", data?.stop_reason || "", "blocks", types);
+    throw new Error("anthropic returned no text block");
+  }
+  text = text.replace(/^```json?\s*/i, "").replace(/```\s*$/, "").trim();
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start > 0 && end > start) text = text.slice(start, end + 1);
+  return text;
 }
 
 export async function generatePreview(payload, siteText, compTexts, opts = {}) {
